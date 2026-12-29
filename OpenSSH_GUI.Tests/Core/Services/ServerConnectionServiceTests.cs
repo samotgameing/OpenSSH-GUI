@@ -66,6 +66,82 @@ public sealed class ServerConnectionServiceTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task Prototype_JumpHost_AsksForBothHostKeysAndReachesTheServer()
+    {
+        var address = await StartServerAsync();
+        var key = LoadKey(ClientKeyPath);
+        var server = new KeyConnectionCredentials(address.Replace("127.0.0.1", "localhost"), Environment.UserName, key);
+
+        (await _service.EstablishConnection(server, Token, new KeyConnectionCredentials(address, Environment.UserName, key))).ShouldBeTrue();
+
+        await _prompt.Received(1).ConfirmUnknownHostKeyAsync(Arg.Is<HostKeyInfo>(info => info!.Host == "127.0.0.1"));
+        await _prompt.Received(1).ConfirmUnknownHostKeyAsync(Arg.Is<HostKeyInfo>(info => info!.Host == "localhost"));
+        await AddRemoteKeyAsync(key.AuthorizedKey);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(true, HostKeyVerificationStatus.Mismatch)]
+    [InlineData(false, HostKeyVerificationStatus.Revoked)]
+    public async Task Prototype_ChangedOrRevokedHostKey_IsRejectedWithoutPrompt(bool changed, HostKeyVerificationStatus status)
+    {
+        var address = await StartServerAsync();
+        var name = $"[127.0.0.1]:{address.Split(':')[1]}";
+        var key = await File.ReadAllTextAsync(Path.Combine(_directory.FullName, changed ? "client.pub" : "host.pub"), Token);
+        await File.WriteAllTextAsync(Path.Combine(_directory.FullName, "client_known_hosts"), $"{(changed ? "" : "@revoked ")}{name} {key}", Token);
+
+        var error = await Should.ThrowAsync<HostKeyVerificationException>(async () => await ConnectAsync(address));
+
+        error.Status.ShouldBe(status);
+        await _prompt.DidNotReceive().ConfirmUnknownHostKeyAsync(Arg.Any<HostKeyInfo>());
+    }
+
+    [AvaloniaTheory]
+    [InlineData("-t ed25519")]
+    [InlineData("-t ed25519 -N secret")]
+    [InlineData("-t ecdsa -b 256")]
+    [InlineData("-t ecdsa -b 384")]
+    [InlineData("-t ecdsa -b 521")]
+    [InlineData("-t rsa -b 2048")]
+    [InlineData("-t rsa -b 4096")]
+    [InlineData("-t rsa -b 3072 -m PEM")]
+    [InlineData("-t rsa -b 3072 -m PKCS8 -N secret")]
+    [InlineData("-t ecdsa -b 256 -m PEM")]
+    [InlineData("ppk")]
+    public async Task Prototype_KeyType_Connects(string arguments)
+    {
+        var address = await StartServerAsync();
+        File.Delete(ClientKeyPath);
+        File.Delete(ClientKeyPath + ".pub");
+        var path = ClientKeyPath;
+        if (arguments == "ppk")
+        {
+            var generated = SshKey.Generate(new SshKeyGenerateInfo(SshKeyType.ED25519));
+            path += ".ppk";
+            await File.WriteAllTextAsync(path, generated.ToPuttyFormat(new SshKeyEncryptionNone(), SshKeyFormat.PuTTYv3), Token);
+            await File.WriteAllTextAsync(ClientKeyPath + ".pub", generated.ToOpenSshPublicFormat(), Token);
+        }
+        else
+        {
+            var isEncrypted = arguments.Contains("-N");
+            using var keygen = Process.Start("ssh-keygen", [..arguments.Split(' '), ..isEncrypted ? Array.Empty<string>() : ["-N", ""], "-q", "-f", path]);
+            await keygen.WaitForExitAsync(Token);
+        }
+
+        var key = LoadKey(path);
+        if (key.NeedsPassword) key.SetPassword("secret"u8).ShouldBeTrue();
+        (await _service.EstablishConnection(new KeyConnectionCredentials(address, Environment.UserName, key), Token)).ShouldBeTrue();
+    }
+
+    [AvaloniaTheory]
+    [InlineData("KexAlgorithms diffie-hellman-group14-sha256")]
+    [InlineData("KexAlgorithms diffie-hellman-group14-sha1")]
+    [InlineData("KexAlgorithms ecdh-sha2-nistp256")]
+    [InlineData("Ciphers aes128-cbc")]
+    [InlineData("Ciphers aes256-ctr\nMACs hmac-sha1")]
+    [InlineData("Ciphers aes256-ctr\nMACs hmac-sha2-256")]
+    public async Task Prototype_OldServer_Connects(string option) => await ConnectAsync(await StartServerAsync(serverOption: option));
+
+    [AvaloniaFact]
     public async Task AuthorizedKeys_AddAndRemove_KeepsOtherLines()
     {
         await ConnectAsync();
@@ -270,7 +346,7 @@ public sealed class ServerConnectionServiceTests : IDisposable
         return key;
     }
 
-    private async Task<string> StartServerAsync(string sftpOptions = "")
+    private async Task<string> StartServerAsync(string sftpOptions = "", string serverOption = "")
     {
         // In the CI a missing server must fail, otherwise nobody notices that these tests no longer run.
         Assert.SkipUnless(OperatingSystem.IsLinux() && (File.Exists(Sshd) || Environment.GetEnvironmentVariable("CI") is not null), "Needs sshd on Linux.");
@@ -295,6 +371,7 @@ public sealed class ServerConnectionServiceTests : IDisposable
                  PidFile none
                  StrictModes no
                  UsePAM no
+                 {serverOption}
                  Subsystem sftp internal-sftp -d {Path.Combine(_directory.FullName, "home")} {sftpOptions}
                  """, Token);
             _server?.Dispose();

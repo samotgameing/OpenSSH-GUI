@@ -1,5 +1,6 @@
-﻿using OpenSSH_GUI.Core.Lib.Keys;
-using Renci.SshNet;
+using OpenSSH_GUI.Core.Lib.Keys;
+using SshNet.Keygen.Extensions;
+using Tmds.Ssh;
 
 namespace OpenSSH_GUI.Core.Lib.Misc;
 
@@ -53,22 +54,22 @@ public abstract class ConnectionCredentials
     /// </summary>
     public string Username { get; }
 
+    /// <summary>The credentials in the form that Tmds.Ssh uses. Throws when there is no usable credential.</summary>
+    public virtual List<Credential> GetCredentials() => [];
+
     /// <summary>
-    ///     Retrieves the connection information based on the provided credentials.
+    ///     Creates the credentials for public key authentication. Keys that are still locked are left out. Tmds.Ssh reads only
+    ///     the OpenSSH format, so every key is converted in memory.
     /// </summary>
-    /// <returns>
-    ///     The <see cref="ConnectionInfo" /> object representing the SSH connection information.
-    /// </returns>
-    public virtual ConnectionInfo GetConnectionInfo() => AddAuthenticationMethods(new NoneAuthenticationMethod(Username));
-
-    protected ConnectionInfo AddAuthenticationMethods(params AuthenticationMethod[] methods) => new(Hostname, Port, Username, methods);
-
-    /// <summary>Creates the method for public key authentication. Keys that are still locked are left out.</summary>
-    protected AuthenticationMethod CreateKeyMethod(IEnumerable<SshKeyFile> keys)
+    protected static List<Credential> CreateKeyCredentials(IEnumerable<SshKeyFile> keys)
     {
-        IPrivateKeySource[] unlocked = [..keys.Select(key => key.PrivateKeyFile).OfType<PrivateKeyFile>()];
-        return unlocked.Length > 0
-            ? new PrivateKeyAuthenticationMethod(Username, unlocked)
+        List<Credential> unlocked =
+        [
+            ..keys.Where(key => key.PrivateKeyFile is not null).Select(key =>
+                new PrivateKeyCredential(key.PrivateKeyFile!.ToOpenSshFormat().ToCharArray(), (string?)null, key.FileName ?? "key"))
+        ];
+        return unlocked.Count > 0
+            ? unlocked
             : throw new InvalidOperationException("There is no unlocked key for this connection.");
     }
 }
@@ -79,25 +80,13 @@ public abstract class ConnectionCredentials
 public class KeyConnectionCredentials(string hostname, string username, SshKeyFile? key)
     : ConnectionCredentials(hostname, username)
 {
-    /// <summary>
-    ///     Retrieves the connection information based on the provided credentials.
-    /// </summary>
-    /// <returns>
-    ///     The <see cref="ConnectionInfo" /> object representing the SSH connection information.
-    /// </returns>
-    public override ConnectionInfo GetConnectionInfo() => AddAuthenticationMethods(CreateKeyMethod(key is null ? [] : [key]));
+    public override List<Credential> GetCredentials() => CreateKeyCredentials(key is null ? [] : [key]);
 }
 
 public class MultiKeyConnectionCredentials(string hostname, string username, IEnumerable<SshKeyFile>? keys)
     : ConnectionCredentials(hostname, username)
 {
-    /// <summary>
-    ///     Retrieves the connection information for establishing an SSH connection.
-    /// </summary>
-    /// <returns>
-    ///     The <see cref="ConnectionInfo" /> object representing the SSH connection information.
-    /// </returns>
-    public override ConnectionInfo GetConnectionInfo() => AddAuthenticationMethods(CreateKeyMethod(keys ?? []));
+    public override List<Credential> GetCredentials() => CreateKeyCredentials(keys ?? []);
 }
 
 public class PasswordConnectionCredentials(
@@ -106,9 +95,5 @@ public class PasswordConnectionCredentials(
     string password)
     : ConnectionCredentials(hostname, username)
 {
-    /// <summary>
-    ///     Retrieves the connection information based on the provided credentials.
-    /// </summary>
-    /// <returns>The <see cref="ConnectionInfo" /> object representing the SSH connection information.</returns>
-    public override ConnectionInfo GetConnectionInfo() => AddAuthenticationMethods(new PasswordAuthenticationMethod(Username, password));
+    public override List<Credential> GetCredentials() => [new PasswordCredential(password)];
 }

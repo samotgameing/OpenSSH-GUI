@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using OpenSSH_GUI.Core.Enums;
 using OpenSSH_GUI.Core.Extensions;
 using OpenSSH_GUI.Core.Lib.AuthorizedKeys;
@@ -8,9 +8,7 @@ using ReactiveUI;
 using ReactiveUI.Primitives;
 using ReactiveUI.Primitives.Disposables;
 using ReactiveUI.SourceGenerators;
-using Renci.SshNet;
-using Renci.SshNet.Common;
-using Renci.SshNet.Sftp;
+using Tmds.Ssh;
 
 namespace OpenSSH_GUI.Core.Lib.Misc;
 
@@ -18,12 +16,19 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
 {
     private const string RemoteSshDirectory = ".ssh";
 
-    // SftpClient.ChangePermissions expects the octal digits written as a decimal number (e.g. 700 => rwx------).
-    private const short RemoteSshDirectoryMode = 700;
+    private const UnixFilePermissions RemoteSshFileMode = UnixFilePermissions.UserRead | UnixFilePermissions.UserWrite;
 
-    private const short RemoteSshFileMode = 600;
+    private const UnixFilePermissions RemoteSshDirectoryMode = RemoteSshFileMode | UnixFilePermissions.UserExecute;
 
     private readonly MultipleDisposable _disposables = new();
+
+    private readonly Func<HostKeyInfo, bool> _hostKeyValidator;
+
+    private readonly ConnectionCredentials? _jumpHost;
+
+    private SshClient? _client;
+
+    private SftpClient? _sftp;
 
     [ObservableAsProperty]
     public partial string ConnectionString { get; }
@@ -38,23 +43,12 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
     private PlatformID _serverOs = PlatformID.Other;
 
     private ServerConnection(ConnectionCredentials? credentials = null,
-        Func<HostKeyInfo, bool>? hostKeyValidator = null)
+        Func<HostKeyInfo, bool>? hostKeyValidator = null, ConnectionCredentials? jumpHost = null)
     {
+        _jumpHost = jumpHost;
         ConnectionCredentials = credentials ?? ConnectionCredentials.Empty;
-        var connectionInfo = ConnectionCredentials.GetConnectionInfo();
-        ClientConnection = new SshClient(connectionInfo)
-        {
-            KeepAliveInterval = TimeSpan.FromSeconds(10)
-        };
-        FileTransferConnection = new SftpClient(connectionInfo);
-
         // Without a validator every host key would be accepted - reject unless explicitly verified.
-        hostKeyValidator ??= _ => false;
-        EventHandler<HostKeyEventArgs> onHostKeyReceived = (_, args) =>
-            args.CanTrust = hostKeyValidator(
-                new HostKeyInfo(ConnectionCredentials.Hostname, ConnectionCredentials.Port, args.HostKey));
-        ClientConnection.HostKeyReceived += onHostKeyReceived;
-        FileTransferConnection.HostKeyReceived += onHostKeyReceived;
+        _hostKeyValidator = hostKeyValidator ?? (_ => false);
 
         _connectionStringHelper = this.WhenAnyValue(obj => obj.IsConnected)
             .Select(c => c ? $"{ConnectionCredentials.Username}@{ConnectionCredentials.Hostname}" : string.Empty)
@@ -70,28 +64,15 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
         init => this.RaiseAndSetIfChanged(ref field, value);
     }
 
-    private SshClient ClientConnection
-    {
-        get;
-        init => this.RaiseAndSetIfChanged(ref field, value);
-    }
-
-    /// <summary>
-    ///     SFTP channel used for all remote file access. Transferring file contents over SFTP avoids
-    ///     building shell command lines from file paths or file contents.
-    /// </summary>
-    private SftpClient FileTransferConnection
-    {
-        get;
-        init => this.RaiseAndSetIfChanged(ref field, value);
-    }
+    /// <summary>Runs over the same connection as the commands, so the host key is verified once.</summary>
+    private SftpClient Sftp => _sftp ?? throw new InvalidOperationException("There is no connection to a server.");
 
     /// <inheritdoc />
     public void Dispose()
     {
         _disposables.Dispose();
-        FileTransferConnection.Dispose();
-        ClientConnection.Dispose();
+        _sftp?.Dispose();
+        _client?.Dispose();
     }
 
     /// <summary>
@@ -103,14 +84,36 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
     ///     during the key exchange when it returns <c>false</c>.
     /// </param>
     public static ServerConnection WithCredentials(ConnectionCredentials credentials,
-        Func<HostKeyInfo, bool> hostKeyValidator) => new(credentials, hostKeyValidator);
+        Func<HostKeyInfo, bool> hostKeyValidator, ConnectionCredentials? jumpHost = null) => new(credentials, hostKeyValidator, jumpHost);
+
+    private SshClientSettings CreateSettings(ConnectionCredentials credentials, Proxy? proxy = null) => new()
+    {
+        HostName = credentials.Hostname,
+        Port = credentials.Port,
+        UserName = credentials.Username,
+        Credentials = credentials.GetCredentials(),
+        Proxy = proxy,
+        KeepAliveInterval = TimeSpan.FromSeconds(10),
+        // The caller limits the time, see ServerConnectionService. An infinite value is not allowed here.
+        ConnectTimeout = TimeSpan.FromMinutes(1),
+        AutoConnect = false,
+        AutoReconnect = false,
+        // KnownHostKeyStore alone decides. Tmds.Ssh neither reads nor writes known_hosts files.
+        UserKnownHostsFilePaths = [],
+        GlobalKnownHostsFilePaths = [],
+        UpdateKnownHostsFileAfterAuthentication = false,
+        HostAuthentication = (context, _) => ValueTask.FromResult(_hostKeyValidator(ToHostKeyInfo(context.ConnectionInfo)))
+    };
+
+    private static HostKeyInfo ToHostKeyInfo(SshConnectionInfo connection) =>
+        new(connection.HostName, connection.Port, Convert.FromBase64String(connection.ServerKey.Key.ToString().Split(' ')[1]));
 
     public async ValueTask<bool> ConnectToServerAsync(CancellationToken token = default)
     {
-        await ClientConnection.ConnectAsync(token);
-        if (ClientConnection.IsConnected)
-            await FileTransferConnection.ConnectAsync(token);
-        IsConnected = ClientConnection.IsConnected && FileTransferConnection.IsConnected;
+        _client = new SshClient(CreateSettings(ConnectionCredentials, _jumpHost is null ? null : new SshProxy(CreateSettings(_jumpHost))));
+        await _client.ConnectAsync(token);
+        _sftp = await _client.OpenSftpClientAsync(token);
+        IsConnected = true;
         if (!IsConnected) return ServerOs != PlatformID.Other && IsConnected;
         ServerOs = await GetServerOsAsync(token);
         ConnectionTime = DateTime.Now;
@@ -121,9 +124,9 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
     {
         try
         {
-            FileTransferConnection.Disconnect();
-            ClientConnection.Disconnect();
-            IsConnected = ClientConnection.IsConnected;
+            _sftp?.Dispose();
+            _client?.Dispose();
+            IsConnected = false;
             return ValueTask.FromResult(true);
         }
         catch (Exception)
@@ -170,9 +173,9 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
     {
         if (!IsConnected) throw new InvalidOperationException("There is no connection to a server.");
         var path = GetRemotePath(file);
-        if (!await FileTransferConnection.ExistsAsync(path, token)) return string.Empty;
+        if (await Sftp.GetAttributesAsync(path, true, token) is null) return string.Empty;
         using var content = new MemoryStream();
-        await FileTransferConnection.DownloadFileAsync(path, content, token);
+        await Sftp.DownloadFileAsync(path, content, null, token);
         return Encoding.UTF8.GetString(content.ToArray());
     }
 
@@ -185,23 +188,17 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
         var path = GetRemotePath(file);
         var isUnix = ServerOs is PlatformID.Unix or PlatformID.MacOSX;
 
-        if (!await FileTransferConnection.ExistsAsync(RemoteSshDirectory, token))
-        {
-            await FileTransferConnection.CreateDirectoryAsync(RemoteSshDirectory, token);
-            if (isUnix) FileTransferConnection.ChangePermissions(RemoteSshDirectory, RemoteSshDirectoryMode);
-        }
+        if (await Sftp.GetAttributesAsync(RemoteSshDirectory, true, token) is null)
+            await Sftp.CreateNewDirectoryAsync(RemoteSshDirectory, false, RemoteSshDirectoryMode, token);
 
-        // The resolved path, so a symbolic link stays and only its target is replaced.
-        var existing = await FileTransferConnection.ExistsAsync(path, token)
-            ? await FileTransferConnection.GetAsync(path, token)
-            : null;
+        var existing = await Sftp.GetAttributesAsync(path, true, token);
         var bytes = new UTF8Encoding(false).GetBytes(content);
 
         // On Windows a new file would lose the access rights of the old one. A write-protected file must stay unchanged.
-        if (existing is not null && isUnix && existing.OwnerCanWrite && await TryReplaceRemoteFileAsync(existing, bytes, token)) return;
+        if (existing is not null && isUnix && existing.Permissions.HasFlag(UnixFilePermissions.UserWrite) &&
+            await TryReplaceRemoteFileAsync(path, existing, bytes, token)) return;
 
         await OverwriteRemoteFileAsync(path, bytes, token);
-        if (existing is null && isUnix) FileTransferConnection.ChangePermissions(path, RemoteSshFileMode);
     }
 
     /// <summary>
@@ -211,32 +208,35 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
     /// <returns>
     ///     <see langword="false" /> if the server does not allow to create or rename files here. The old file is unchanged then.
     /// </returns>
-    private async ValueTask<bool> TryReplaceRemoteFileAsync(ISftpFile existing, byte[] bytes, CancellationToken token)
+    private async ValueTask<bool> TryReplaceRemoteFileAsync(string path, FileEntryAttributes existing, byte[] bytes, CancellationToken token)
     {
-        var temporary = $"{existing.FullName}.{Guid.NewGuid():N}.tmp";
+        // The resolved path, so a symbolic link stays and only its target is replaced.
+        var target = await Sftp.GetRealPathAsync(path, token);
+        var temporary = $"{target}.{Guid.NewGuid():N}.tmp";
         var renamed = false;
         try
         {
-            await using (var remoteFile =
-                         await FileTransferConnection.OpenAsync(temporary, FileMode.CreateNew, FileAccess.Write, token))
+            await using (var remoteFile = await Sftp.CreateNewFileAsync(temporary, FileAccess.Write, new FileOpenOptions { CreatePermissions = RemoteSshFileMode }, token))
             {
                 await remoteFile.WriteAsync(bytes, token);
+                await remoteFile.CloseAsync(token);
             }
 
             // The new file belongs to the login user. Another owner can only be kept by writing into the old file.
-            if ((await FileTransferConnection.GetAttributesAsync(temporary, token)).UserId != existing.UserId) return false;
-            FileTransferConnection.ChangePermissions(temporary, GetMode(existing));
-            FileTransferConnection.RenameFile(temporary, existing.FullName, true);
+            if ((await Sftp.GetAttributesAsync(temporary, true, token))?.Uid != existing.Uid) return false;
+            await Sftp.SetAttributesAsync(temporary, existing.Permissions, cancellationToken: token);
+            await Sftp.RenameAsync(temporary, target, token);
             renamed = true;
             return true;
         }
-        catch (Exception e) when (e is SftpPermissionDeniedException or NotSupportedException)
+        // Prototype: Tmds.Ssh 0.91.0 has no posix-rename@openssh.com, so OpenSSH answers "Failure" when the target exists.
+        catch (SftpException e) when (e.Error is SftpError.PermissionDenied or SftpError.Unsupported or SftpError.Failure)
         {
             return false;
         }
         finally
         {
-            if (!renamed) TryDeleteRemoteFile(temporary);
+            if (!renamed) await TryDeleteRemoteFileAsync(temporary);
         }
     }
 
@@ -245,18 +245,17 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
     /// </summary>
     private async ValueTask OverwriteRemoteFileAsync(string path, byte[] bytes, CancellationToken token)
     {
-        await using var remoteFile =
-            await FileTransferConnection.OpenAsync(path, FileMode.OpenOrCreate, FileAccess.Write, token);
+        await using var remoteFile = await Sftp.OpenOrCreateFileAsync(path, FileAccess.Write, new FileOpenOptions { CreatePermissions = RemoteSshFileMode }, token);
         await remoteFile.WriteAsync(bytes, token);
-        await remoteFile.FlushAsync(token);
-        remoteFile.SetLength(bytes.Length);
+        await remoteFile.SetLengthAsync(bytes.Length, token);
+        await remoteFile.CloseAsync(token);
     }
 
-    private void TryDeleteRemoteFile(string path)
+    private async ValueTask TryDeleteRemoteFileAsync(string path)
     {
         try
         {
-            if (FileTransferConnection.IsConnected && FileTransferConnection.Exists(path)) FileTransferConnection.DeleteFile(path);
+            await Sftp.DeleteFileAsync(path, CancellationToken.None);
         }
         catch (Exception e) when (e is SshException or IOException or ObjectDisposedException)
         {
@@ -264,31 +263,17 @@ public sealed partial class ServerConnection : ReactiveObject, IDisposable
         }
     }
 
-    /// <summary>The access rights in the notation of <see cref="SftpClient.ChangePermissions" />.</summary>
-    private static short GetMode(ISftpFile file)
-    {
-        return (short)(100 * Digit(file.OwnerCanRead, file.OwnerCanWrite, file.OwnerCanExecute) +
-                       10 * Digit(file.GroupCanRead, file.GroupCanWrite, file.GroupCanExecute) +
-                       Digit(file.OthersCanRead, file.OthersCanWrite, file.OthersCanExecute));
-
-        static int Digit(bool read, bool write, bool execute) => (read ? 4 : 0) + (write ? 2 : 0) + (execute ? 1 : 0);
-    }
-
     private async ValueTask<PlatformID> GetServerOsAsync(CancellationToken token = default)
     {
-        using var unixCommand = ClientConnection.CreateCommand("uname -s");
-        await unixCommand.ExecuteAsync(token);
+        if ((await ExecuteAsync("uname -s", token)).ExitCode == 0) return PlatformID.Unix;
+        var (exitCode, output) = await ExecuteAsync("cmd /c ver", token);
+        return exitCode == 0 && output.Contains("Windows", StringComparison.OrdinalIgnoreCase) ? PlatformID.Win32NT : PlatformID.Other;
+    }
 
-        if (unixCommand.ExitStatus == 0)
-            return PlatformID.Unix;
-
-        using var windowsCommand = ClientConnection.CreateCommand("cmd /c ver");
-        await windowsCommand.ExecuteAsync(token);
-
-        if (windowsCommand.ExitStatus == 0 &&
-            windowsCommand.Result.Contains("Windows", StringComparison.OrdinalIgnoreCase))
-            return PlatformID.Win32NT;
-
-        return PlatformID.Other;
+    private async ValueTask<(int ExitCode, string Output)> ExecuteAsync(string command, CancellationToken token)
+    {
+        using var process = await _client!.ExecuteAsync(command, token);
+        var (output, _) = await process.ReadToEndAsStringAsync(token);
+        return (await process.GetExitCodeAsync(token), output);
     }
 }

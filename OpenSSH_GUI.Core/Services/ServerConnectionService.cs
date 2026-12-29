@@ -78,25 +78,23 @@ public sealed partial class ServerConnectionService : ReactiveObject, IDisposabl
     ///     Returns <c>true</c> if the connection is successfully established; otherwise, <c>false</c>.
     /// </returns>
     public async ValueTask<bool> EstablishConnection(ConnectionCredentials connectionCredentials,
-        CancellationToken token = default)
+        CancellationToken token = default, ConnectionCredentials? jumpHost = null)
     {
         try
         {
-            var (connected, rejectedKey) = await TryConnectAsync(connectionCredentials, token);
-            if (rejectedKey is null) return connected;
+            // The jump host and the server each have a host key that may be unknown.
+            for (var unknownKeys = jumpHost is null ? 1 : 2;; unknownKeys--)
+            {
+                var (connected, rejectedKey) = await TryConnectAsync(connectionCredentials, jumpHost, token);
+                if (rejectedKey is null) return connected;
 
-            if (rejectedKey.Status is not HostKeyVerificationStatus.Unknown)
-                throw new HostKeyVerificationException(rejectedKey.HostKey, rejectedKey.Status);
+                // Trust on first use: the user has to confirm the fingerprint before the key is stored.
+                if (unknownKeys == 0 || rejectedKey.Status is not HostKeyVerificationStatus.Unknown ||
+                    !await _hostKeyTrustPrompt.ConfirmUnknownHostKeyAsync(rejectedKey.HostKey))
+                    throw new HostKeyVerificationException(rejectedKey.HostKey, rejectedKey.Status);
 
-            // Trust on first use: the user has to confirm the fingerprint before the key is stored.
-            if (!await _hostKeyTrustPrompt.ConfirmUnknownHostKeyAsync(rejectedKey.HostKey))
-                throw new HostKeyVerificationException(rejectedKey.HostKey, rejectedKey.Status);
-
-            _knownHostKeyStore.Add(rejectedKey.HostKey);
-            (connected, rejectedKey) = await TryConnectAsync(connectionCredentials, token);
-            return rejectedKey is null
-                ? connected
-                : throw new HostKeyVerificationException(rejectedKey.HostKey, rejectedKey.Status);
+                _knownHostKeyStore.Add(rejectedKey.HostKey);
+            }
         }
         catch (Exception e)
         {
@@ -113,7 +111,7 @@ public sealed partial class ServerConnectionService : ReactiveObject, IDisposabl
     ///     because the host key could not be verified.
     /// </returns>
     private async ValueTask<(bool Connected, RejectedHostKey? RejectedKey)> TryConnectAsync(
-        ConnectionCredentials connectionCredentials, CancellationToken token)
+        ConnectionCredentials connectionCredentials, ConnectionCredentials? jumpHost, CancellationToken token)
     {
         RejectedHostKey? rejectedKey = null;
         DisposeCurrentConnection();
@@ -124,7 +122,7 @@ public sealed partial class ServerConnectionService : ReactiveObject, IDisposabl
                 if (status is HostKeyVerificationStatus.Trusted) return true;
                 rejectedKey ??= new RejectedHostKey(hostKey, status);
                 return false;
-            });
+            }, jumpHost);
 
         try
         {
