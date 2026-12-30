@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.9.0](https://github.com/frequency403/OpenSSH-GUI/compare/v3.8.0...v3.9.0) (2026-12-30)
+
+
+### Features
+
+* add syntax colors, line numbers and search to the SSH config editor ([9fd2d9b](https://github.com/frequency403/OpenSSH-GUI/commit/9fd2d9b340b0e4c4e0f9ce0a177f4ae51e5e470b))
+* import private keys from files or by drag and drop ([#122](https://github.com/frequency403/OpenSSH-GUI/issues/122)) ([9c4a444](https://github.com/frequency403/OpenSSH-GUI/commit/9c4a4445a41de1a9a46e29224bfc08482971e830))
+* set a key up for GitHub and GitLab and sign commits with it ([#123](https://github.com/frequency403/OpenSSH-GUI/issues/123)) ([1454024](https://github.com/frequency403/OpenSSH-GUI/commit/14540245fe688a1d3657050ce9845578d38c7dc5))
+* warn about unsafe keys and correct file permissions on click ([#121](https://github.com/frequency403/OpenSSH-GUI/issues/121)) ([738b96f](https://github.com/frequency403/OpenSSH-GUI/commit/738b96f00ff72f8d9b07837f6948762a27bec663))
+
 ## [3.8.0](https://github.com/frequency403/OpenSSH-GUI/compare/v3.7.0...v3.8.0) (2026-12-29)
 
 
